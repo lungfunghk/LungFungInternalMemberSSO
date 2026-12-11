@@ -189,6 +189,29 @@ class JWTAuthenticationMiddleware:
     LOOP_GUARD_LIMIT = 2      # 允許 2 次自動重導，第 3 次停下
     LOOP_GUARD_TTL = 180      # 秒
 
+    def _build_login_url(self, next_url: str) -> str:
+        """組出登入頁 URL。
+
+        2026-12-11 修正：部分子系統（例如 taicheng／大正銷售發票）沒有
+        `portal:login` 路由，舊碼 reverse 失敗就直接回 500，令每個未登入
+        請求都變成 Internal Server Error。
+        改為依序嘗試 `portal:login` → `login` → 直接導向 SSO 登入頁，
+        永不因缺路由而 500。
+        """
+        for name in ('portal:login', 'login'):
+            try:
+                return f"{reverse(name)}?next={next_url}"
+            except Exception:
+                continue
+
+        sso_base = str(settings.SSO_SERVICE.get('URL', '')).rstrip('/')
+        if sso_base:
+            logger.warning('找不到本機登入路由，改用 SSO 登入頁: %s', sso_base)
+            return f"{sso_base}/auth/login/?next={next_url}"
+
+        logger.error('無可用登入頁（既無 portal:login，亦未設定 SSO_SERVICE[URL]）')
+        return f"/?next={next_url}"
+
     def _loop_guard_count(self, request) -> int:
         try:
             return int(request.COOKIES.get(self.LOOP_GUARD_COOKIE, 0) or 0)
@@ -286,18 +309,9 @@ class JWTAuthenticationMiddleware:
                 if guard_response is not None:
                     return guard_response
 
-                try:
-                    redirect_url = reverse('portal:login') + f"?next={next_url}"
-                    logger.info(f"重定向到登錄頁面: {redirect_url}")
-                    return self._mark_loop_guard(request, redirect(redirect_url))
-                except Exception as e:
-                    logger.error(f"重定向到登錄頁面時發生錯誤: {str(e)}")
-                    # 如果無法重定向到登錄頁面，顯示錯誤提示
-                    return HttpResponse(
-                        "系統配置錯誤：無法找到登錄頁面。請聯繫管理員。",
-                        content_type="text/html",
-                        status=500
-                    )
+                redirect_url = self._build_login_url(next_url)
+                logger.info(f"重定向到登錄頁面: {redirect_url}")
+                return self._mark_loop_guard(request, redirect(redirect_url))
                 
             return self.get_response(request)
             
