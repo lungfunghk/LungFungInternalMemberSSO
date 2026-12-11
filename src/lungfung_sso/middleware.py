@@ -180,6 +180,47 @@ class JWTAuthenticationMiddleware:
         )
         return response
         
+    # ---- SSO 重導循環斷路器（2026-12-11）----------------------------------
+    # 背景：子系統驗證失敗 → 重導去 SSO → SSO 發新 token → 子系統仍失敗 → 再重導，
+    # 形成無限循環（實測單日 lfmember 收到 13,707 次 /portal/authorize/）。
+    # 原本只有 'from_sso' 查詢參數偵測，但沒有任何地方設定它，所以是死代碼。
+    # 改為用短效 cookie 計數，跨重導仍保留，連續失敗達上限就停止自動重導。
+    LOOP_GUARD_COOKIE = 'sso_loop_guard'
+    LOOP_GUARD_LIMIT = 2      # 允許 2 次自動重導，第 3 次停下
+    LOOP_GUARD_TTL = 180      # 秒
+
+    def _loop_guard_count(self, request) -> int:
+        try:
+            return int(request.COOKIES.get(self.LOOP_GUARD_COOKIE, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _loop_guard_exceeded(self, request):
+        """達到上限時回傳 403 頁面（停止重導），否則回傳 None。"""
+        count = self._loop_guard_count(request)
+        if count < self.LOOP_GUARD_LIMIT:
+            return None
+        logger.error('偵測到 SSO 重導循環（已連續 %s 次），停止自動重導', count)
+        messages.error(request, '登入狀態同步失敗，請按「重新登入」再試；若持續出現請聯絡 IT。')
+        try:
+            response = render(request, 'portal/403.html', status=403)
+        except Exception:
+            response = HttpResponse('登入狀態同步失敗，請重新登入。', status=403)
+        response.delete_cookie(self.LOOP_GUARD_COOKIE)
+        return response
+
+    def _mark_loop_guard(self, request, response):
+        """在重導回應上累加計數。"""
+        response.set_cookie(
+            self.LOOP_GUARD_COOKIE,
+            str(self._loop_guard_count(request) + 1),
+            max_age=self.LOOP_GUARD_TTL,
+            secure=not getattr(settings, 'DEBUG', False),
+            httponly=True,
+            samesite='Lax',
+        )
+        return response
+
     def __call__(self, request):
         start_time = time.time()
         
@@ -241,16 +282,14 @@ class JWTAuthenticationMiddleware:
                     return self.get_response(request)
                 
                 next_url = quote(request.get_full_path())
-                # 檢查是否存在重定向循環標記
-                if 'from_sso' in request.GET:
-                    logger.warning("檢測到重定向循環，使用403響應")
-                    messages.error(request, '登入過程發生錯誤：重定向循環')
-                    return render(request, 'portal/403.html', status=403)
-                    
+                guard_response = self._loop_guard_exceeded(request)
+                if guard_response is not None:
+                    return guard_response
+
                 try:
                     redirect_url = reverse('portal:login') + f"?next={next_url}"
                     logger.info(f"重定向到登錄頁面: {redirect_url}")
-                    return redirect(redirect_url)
+                    return self._mark_loop_guard(request, redirect(redirect_url))
                 except Exception as e:
                     logger.error(f"重定向到登錄頁面時發生錯誤: {str(e)}")
                     # 如果無法重定向到登錄頁面，顯示錯誤提示
@@ -418,8 +457,11 @@ class JWTAuthenticationMiddleware:
             if not request.path.startswith('/api/'):
                 next_url = quote(request.get_full_path())
                 redirect_url = f"{settings.SSO_SERVICE['URL']}?next={next_url}"
+                guard_response = self._loop_guard_exceeded(request)
+                if guard_response is not None:
+                    return guard_response
                 logger.info(f"SSO 服務錯誤，重定向到登錄頁面: {redirect_url}")
-                return redirect(redirect_url)
+                return self._mark_loop_guard(request, redirect(redirect_url))
                 
             return JsonResponse({
                 'code': 'sso_service_error',
@@ -434,8 +476,11 @@ class JWTAuthenticationMiddleware:
             if not request.path.startswith('/api/'):
                 next_url = quote(request.get_full_path())
                 redirect_url = f"{settings.SSO_SERVICE['URL']}?next={next_url}"
+                guard_response = self._loop_guard_exceeded(request)
+                if guard_response is not None:
+                    return guard_response
                 logger.info(f"發生錯誤，重定向到登錄頁面: {redirect_url}")
-                return redirect(redirect_url)
+                return self._mark_loop_guard(request, redirect(redirect_url))
                 
             return JsonResponse({
                 'code': 'auth_error',
@@ -445,4 +490,7 @@ class JWTAuthenticationMiddleware:
             auth_latency.observe(time.time() - start_time)
             logger.debug(f"請求處理完成，耗時: {time.time() - start_time:.3f}秒")
             
-        return self.get_response(request)
+        response = self.get_response(request)
+        if getattr(request.user, 'is_authenticated', False) and request.COOKIES.get(self.LOOP_GUARD_COOKIE):
+            response.delete_cookie(self.LOOP_GUARD_COOKIE)
+        return response

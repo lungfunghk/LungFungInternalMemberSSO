@@ -38,20 +38,35 @@ class SSOAuthentication(BaseAuthentication):
         """
         # 從 HTTP 頭或 cookie 中獲取令牌
         try:
-            token = self._get_token_from_request(request)
-            if not token:
+            tokens = self._get_token_candidates(request)
+            if not tokens:
                 logger.debug("未找到令牌，跳過 SSO 認證")
                 return None
-                
-            # 從令牌獲取用戶
-            user = self._get_user_from_token(token)
-            if not user:
-                logger.warning("令牌驗證失敗，無法獲取用戶")
-                raise TokenError("無效的認證令牌")
-                
+
+            user = None
+            last_error = None
+            for index, token in enumerate(tokens):
+                try:
+                    candidate_user = self._get_user_from_token(token)
+                    if candidate_user:
+                        if index > 0:
+                            logger.info(
+                                "Bearer token 驗證失敗，已改用 cookie 中的新 token（第 %d 個候選）",
+                                index + 1,
+                            )
+                        user = candidate_user
+                        break
+                except (TokenError, TokenExpiredError) as exc:
+                    last_error = exc
+                    logger.debug("第 %d 個令牌候選驗證失敗: %s", index + 1, exc)
+
+            if user is None:
+                logger.warning("所有令牌候選均驗證失敗，無法獲取用戶")
+                raise last_error or TokenError("無效的認證令牌")
+
             # 獲取用戶權限
             self._load_user_permissions(user)
-            
+
             return (user, None)
         except TokenError as e:
             logger.warning(f"令牌錯誤: {str(e)}")
@@ -63,34 +78,41 @@ class SSOAuthentication(BaseAuthentication):
             logger.error(f"認證過程發生意外錯誤: {str(e)}", exc_info=True)
             raise AuthenticationFailed("認證過程發生錯誤")
             
-    def _get_token_from_request(self, request):
+    def _get_token_candidates(self, request):
         """
-        從請求中提取認證令牌
-        
-        按以下順序檢查:
+        從請求中提取「所有」認證令牌候選，按優先順序返回。
+
+        按以下順序:
         1. Authorization 頭 (Bearer token)
         2. auth_access_token cookie
-        
-        參數:
-            request: HTTP 請求對象
-            
-        返回:
-            str 或 None: 令牌值或 None（如果未找到）
+
+        為什麼需要多個候選（2026-12-11 修正）:
+        子系統前端可能把「已過期」的 access token 留在 localStorage 並以
+        Authorization 頭送出。舊邏輯只取第一個（Bearer）就驗證，於是
+        SSO 授權刷新 cookie 之後，仍一直用那張舊 token 驗證 → 永遠 401
+        → 子系統再次重導去 /portal/authorize/ → 無限循環。
+        改為逐個候選驗證，Bearer 失效時回退到 cookie 的新 token。
         """
-        # 檢查 Authorization 頭
+        candidates = []
+
         auth_header = request.META.get('HTTP_AUTHORIZATION', '')
         if auth_header.startswith('Bearer '):
-            logger.debug("從 Authorization 頭獲取令牌")
-            return auth_header[7:].strip()
-            
-        # 檢查 cookie
-        token = request.COOKIES.get('auth_access_token')
-        if token:
-            logger.debug("從 cookie 獲取令牌")
-            return token
-            
-        logger.debug("未找到令牌")
-        return None
+            bearer = auth_header[7:].strip()
+            if bearer:
+                candidates.append(bearer)
+
+        cookie_token = request.COOKIES.get('auth_access_token')
+        if cookie_token and cookie_token not in candidates:
+            candidates.append(cookie_token)
+
+        if not candidates:
+            logger.debug("未找到令牌")
+        return candidates
+
+    def _get_token_from_request(self, request):
+        """向後兼容：回傳第一個候選令牌。"""
+        candidates = self._get_token_candidates(request)
+        return candidates[0] if candidates else None
         
     def _get_user_from_token(self, token):
         """
